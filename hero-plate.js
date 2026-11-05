@@ -5,7 +5,7 @@
  *
  * Usage (Webflow): put an empty div with  data-hero-plate  inside the sticky hero background
  * and load this file as a module:
- *   <script type="module" src="https://cdn.jsdelivr.net/gh/Scaler-Marketing/virscidian@0.0.6/hero-plate.min.js"></script>
+ *   <script type="module" src="https://cdn.jsdelivr.net/gh/Scaler-Marketing/virscidian@0.0.7/hero-plate.min.js"></script>
  *
  * Optional attributes on that div:
  *   data-scroll-target=".section_spline-hero"   element whose scroll progress drives the camera
@@ -623,7 +623,7 @@ export function heroPlateFactory(THREE) {
     const ds = container.dataset;
     const o = Object.assign({
       maxDpr: 2,
-      maxPixels: 5.5e6, // drawing-buffer pixel budget for very large screens
+      maxPixels: 9e6, // drawing-buffer pixel budget (full 2x Retina up to ~2120x1060 CSS px)
       scrollTarget: ds.scrollTarget
         ? (container.closest(ds.scrollTarget) || document.querySelector(ds.scrollTarget))
         : (container.closest('header, section') || container),
