@@ -5,7 +5,7 @@
  *
  * Usage (Webflow): put an empty div with  data-hero-plate  inside the sticky hero background
  * and load this file as a module:
- *   <script type="module" src="https://cdn.jsdelivr.net/gh/Scaler-Marketing/virscidian@0.0.5/hero-plate.min.js"></script>
+ *   <script type="module" src="https://cdn.jsdelivr.net/gh/Scaler-Marketing/virscidian@0.0.6/hero-plate.min.js"></script>
  *
  * Optional attributes on that div:
  *   data-scroll-target=".section_spline-hero"   element whose scroll progress drives the camera
@@ -62,8 +62,13 @@ export function heroPlateFactory(THREE) {
     mobile: { smoothing: 0.5, a: [0.05, [3400, -3000, 5500], [0.610865, 0.523599, -0.261799]], b: [0.45, [200, -6500, 4500], [1.0472, 0, 0]] }
   };
 
-  // Frosted-plate blur radius as a fraction of the render height (matches Spline's roughness 1 transmission)
-  const BLUR = 0.0222;
+  // Frosted-plate blur: Gaussian sigma as a fraction of the render height (tuned against Spline screenshots).
+  // A separable Gaussian rather than a mipmap lookup, so the frost stays smooth while the camera moves.
+  const BLUR_SIGMA = 0.0095;
+  // Strength of the wells' glass-rim matcap in the image seen *through* the frosted plate. The full
+  // rim highlight (0.8) smeared into white streaks that slid around while scrolling; the wells
+  // seen directly keep the full value.
+  const UNDER_GLASS_MATCAP = 0.3;
 
   // Matcap "reflection_5" sampled in polar form: 48 angles (CCW from +x) x 20 radii
   const BUBBLE_R = [0, 0.15, 0.3, 0.4, 0.5, 0.6, 0.67, 0.73, 0.79, 0.84, 0.88, 0.91, 0.935, 0.955, 0.97, 0.98, 0.987, 0.993, 0.997, 1];
@@ -438,14 +443,14 @@ export function heroPlateFactory(THREE) {
       depthWrite: false,
       depthFunc: THREE.LessEqualDepth,
       uniforms: {
-        tTrans: shared.tTrans, uLod: shared.uLod, uIor: shared.uIor, uThickness: shared.uThickness,
+        tTrans: shared.tTrans, uTransSize: shared.uTransSize, uIor: shared.uIor, uThickness: shared.uThickness,
         uProj: shared.uProj, uSky: shared.uSky, uGround: shared.uGround, uLight: shared.uPlateLight,
         tMatcap: shared.tLine, uMatcap: shared.uPlateMatcap, uOpacity: shared.uOpacity, uP3: shared.uP3
       },
       vertexShader: PLATE_VERTEX,
       fragmentShader: /* glsl */`
         uniform sampler2D tTrans;
-        uniform float uLod;
+        uniform vec4 uTransSize;
         uniform float uIor;
         uniform float uThickness;
         uniform mat4 uProj;
@@ -468,11 +473,66 @@ export function heroPlateFactory(THREE) {
           vec3 ray = refract(-wv, wn, 1.0 / uIor);
           vec4 clip = uProj * viewMatrix * vec4(vWP + normalize(ray) * uThickness, 1.0);
           vec2 uv = clamp(clip.xy / clip.w * 0.5 + 0.5, 0.001, 0.999);
-          vec3 c = textureBicubic(tTrans, uv, uLod).rgb;
+          vec3 c = bicubic(tTrans, uv, uTransSize, 0.0).rgb;
           c = mix(c, c * mix(uGround, uSky, 0.5 * wn.y + 0.5), uLight);
           vec3 m = texture2D(tMatcap, matcapUV(normalize(vN), vV)).rgb;
           c += uMatcap * m * (1.0 - c);
           gl_FragColor = vec4(toOutput(c), uOpacity);
+        }`
+    });
+  }
+
+  // full-screen passes for the frosted-glass blur
+  const FS_VERTEX = /* glsl */`
+    varying vec2 vUv;
+    void main() {
+      vUv = position.xy * 0.5 + 0.5;
+      gl_Position = vec4(position.xy, 0.0, 1.0);
+    }`;
+
+  // 2x downsample with a 4x4 box (four bilinear taps), so the half-size buffer has no aliasing
+  function downsampleMaterial() {
+    return new THREE.ShaderMaterial({
+      depthTest: false, depthWrite: false,
+      uniforms: { tSrc: { value: null }, uTexel: { value: new THREE.Vector2() } },
+      vertexShader: FS_VERTEX,
+      fragmentShader: /* glsl */`
+        uniform sampler2D tSrc;
+        uniform vec2 uTexel;
+        varying vec2 vUv;
+        void main() {
+          gl_FragColor = 0.25 * (texture2D(tSrc, vUv + uTexel * vec2(-1.0, -1.0)) + texture2D(tSrc, vUv + uTexel * vec2(1.0, -1.0)) +
+                                 texture2D(tSrc, vUv + uTexel * vec2(-1.0, 1.0)) + texture2D(tSrc, vUv + uTexel * vec2(1.0, 1.0)));
+        }`
+    });
+  }
+
+  // one direction of a separable Gaussian (pairs of taps merged into single bilinear fetches)
+  function gaussMaterial() {
+    return new THREE.ShaderMaterial({
+      depthTest: false, depthWrite: false,
+      uniforms: { tSrc: { value: null }, uDir: { value: new THREE.Vector2() }, uSigma: { value: 1 } },
+      vertexShader: FS_VERTEX,
+      fragmentShader: /* glsl */`
+        uniform sampler2D tSrc;
+        uniform vec2 uDir;
+        uniform float uSigma;
+        varying vec2 vUv;
+        void main() {
+          float k = -0.5 / (uSigma * uSigma);
+          float r = ceil(uSigma * 3.0);
+          vec4 acc = texture2D(tSrc, vUv);
+          float ws = 1.0;
+          for (int n = 0; n < 48; n++) {
+            float i = float(n) * 2.0 + 1.0;
+            if (i > r) break;
+            float a = exp(k * i * i), b = exp(k * (i + 1.0) * (i + 1.0));
+            float w = a + b;
+            vec2 o = uDir * ((i * a + (i + 1.0) * b) / w);
+            acc += (texture2D(tSrc, vUv + o) + texture2D(tSrc, vUv - o)) * w;
+            ws += 2.0 * w;
+          }
+          gl_FragColor = acc / ws;
         }`
     });
   }
@@ -568,7 +628,9 @@ export function heroPlateFactory(THREE) {
         ? (container.closest(ds.scrollTarget) || document.querySelector(ds.scrollTarget))
         : (container.closest('header, section') || container),
       loadTrigger: ds.loadTrigger === 'none' ? null : (ds.loadTrigger || '.load-trigger'),
-      autoStart: true
+      autoStart: true,
+      blurSigma: BLUR_SIGMA,
+      underGlassMatcap: UNDER_GLASS_MATCAP
     }, opts);
 
     let renderer;
@@ -593,19 +655,33 @@ export function heroPlateFactory(THREE) {
     const camera = new THREE.PerspectiveCamera(15, 1, 200, 20000);
 
     // raw [0..1] values only, so 8-bit is enough (and works on every mobile GPU)
-    const trans = new THREE.WebGLRenderTarget(2, 2, {
+    const rtOpts = {
       type: THREE.UnsignedByteType,
-      generateMipmaps: true,
-      minFilter: THREE.LinearMipmapLinearFilter,
-      magFilter: THREE.LinearFilter
-    });
+      generateMipmaps: false,
+      minFilter: THREE.LinearFilter,
+      magFilter: THREE.LinearFilter,
+      depthBuffer: false
+    };
+    const trans = new THREE.WebGLRenderTarget(2, 2, Object.assign({}, rtOpts, { depthBuffer: true }));
+    const blurA = new THREE.WebGLRenderTarget(2, 2, rtOpts);
+    const blurB = new THREE.WebGLRenderTarget(2, 2, rtOpts);
+    const fsGeo = new THREE.BufferGeometry();
+    fsGeo.setAttribute('position', new THREE.Float32BufferAttribute([-1, -1, 0, 3, -1, 0, -1, 3, 0], 3));
+    const fsQuad = new THREE.Mesh(fsGeo);
+    fsQuad.frustumCulled = false;
+    const fsScene = new THREE.Scene();
+    fsScene.add(fsQuad);
+    const fsCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+    const downMat = downsampleMaterial();
+    const gaussMat = gaussMaterial();
 
     const bgRaw = raw(BG);
     const bgOut = nativeP3 ? bgRaw : p3ToSrgbColor(bgRaw);
     const shared = {
       tBubble: { value: bubbleMatcap() },
       tLine: { value: lineMatcap() },
-      tTrans: { value: trans.texture },
+      tTrans: { value: blurA.texture },
+      uTransSize: { value: new THREE.Vector4(0.5, 0.5, 2, 2) },
       uProj: { value: camera.projectionMatrix },
       uSky: { value: raw('#ffffff') },
       uGround: { value: raw('#828282') },
@@ -613,7 +689,6 @@ export function heroPlateFactory(THREE) {
       uWellMatcap: { value: 0.8 },
       uPlateMatcap: { value: 0.8 },
       uPlateLight: { value: 1.0 },
-      uLod: { value: 4.5 },
       uIor: { value: 1.5 },
       uThickness: { value: 0 },
       uOpacity: { value: 0.9 },
@@ -700,8 +775,15 @@ export function heroPlateFactory(THREE) {
       camera.updateProjectionMatrix();
       const tw = Math.max(2, Math.round((W * dpr) / 2)), th = Math.max(2, Math.round((H * dpr) / 2));
       trans.setSize(tw, th);
-      shared.uLod.value = Math.log2(Math.max(1, BLUR * th));
+      const bw = Math.max(2, Math.round(tw / 2)), bh = Math.max(2, Math.round(th / 2));
+      blurA.setSize(bw, bh);
+      blurB.setSize(bw, bh);
+      shared.uTransSize.value.set(1 / bw, 1 / bh, bw, bh);
+      downMat.uniforms.uTexel.value.set(1 / tw, 1 / th);
+      gaussMat.uniforms.uSigma.value = Math.max(0.5, o.blurSigma * bh);
+      blurSize.set(bw, bh);
     }
+    const blurSize = new THREE.Vector2(2, 2);
     resize();
     // resizing clears the canvas after this frame's render, so redraw right away (no flash when
     // the mobile toolbar collapses)
@@ -729,14 +811,30 @@ export function heroPlateFactory(THREE) {
       // pass 1: wells + background into the transmission target (raw values)
       plateMeshes.forEach((m) => { m.visible = false; });
       shared.uP3.value = 0;
+      shared.uWellMatcap.value = o.underGlassMatcap;
       renderer.setClearColor(bgRaw, 1);
       renderer.setRenderTarget(trans);
       renderer.clear();
       renderer.render(scene, camera);
+      // frosted glass: downsample, then a separable Gaussian (stable while the camera moves)
+      fsQuad.material = downMat;
+      downMat.uniforms.tSrc.value = trans.texture;
+      renderer.setRenderTarget(blurA);
+      renderer.render(fsScene, fsCam);
+      fsQuad.material = gaussMat;
+      gaussMat.uniforms.tSrc.value = blurA.texture;
+      gaussMat.uniforms.uDir.value.set(1 / blurSize.x, 0);
+      renderer.setRenderTarget(blurB);
+      renderer.render(fsScene, fsCam);
+      gaussMat.uniforms.tSrc.value = blurB.texture;
+      gaussMat.uniforms.uDir.value.set(0, 1 / blurSize.y);
+      renderer.setRenderTarget(blurA);
+      renderer.render(fsScene, fsCam);
       // pass 2: full scene to screen
       renderer.setRenderTarget(null);
       plateMeshes.forEach((m) => { m.visible = true; });
       shared.uP3.value = nativeP3 ? 0 : 1;
+      shared.uWellMatcap.value = 0.8;
       renderer.setClearColor(bgOut, 1);
       renderer.render(scene, camera);
     }
@@ -773,7 +871,10 @@ export function heroPlateFactory(THREE) {
       io.disconnect();
       ro.disconnect();
       geos.forEach((g) => g.dispose());
-      [wellMat, plateMat, depthMat].forEach((m) => m.dispose());
+      [wellMat, plateMat, depthMat, downMat, gaussMat].forEach((m) => m.dispose());
+      fsGeo.dispose();
+      blurA.dispose();
+      blurB.dispose();
       shared.tBubble.value.dispose();
       shared.tLine.value.dispose();
       trans.dispose();
