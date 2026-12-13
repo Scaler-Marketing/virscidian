@@ -540,12 +540,15 @@ class VirscidianFormHandler {
         `input[name="${key}"]`,
       );
 
-      // A field built in Webflow already exists: fill it if it is still empty.
-      // (Previously such fields were skipped, so a visitor who landed directly
-      // on a form page submitted them blank.)
+      // A field built in Webflow already exists: always write the current value.
+      // The inline cookie embed fills these fields during page parse, before
+      // marketing-cookie-tracking.js has recorded this visit's params, so it can
+      // leave them blank (first visit) or stale (returning visitor on a new
+      // campaign). `values` already merges the updated cookie with this
+      // session's params, so it is the source of truth.
       if (existingFields.length) {
         existingFields.forEach((field) => {
-          if (!field.value) field.value = values[key];
+          field.value = values[key];
         });
         return;
       }
