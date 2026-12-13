@@ -50,6 +50,14 @@ const FORM_CONFIG = {
     enabled: true,
     allowPatterns: [/^utm_/i, /^gad_/i, /^gclid$/i, /^fbclid$/i],
     sessionStorageKey: "persistQS",
+    cookieName: "marketing_tracking",
+  },
+
+  // Analytics: dataLayer event pushed on every successful submission.
+  leadEvent: {
+    name: "generate_lead",
+    // Longest we hold a redirect waiting for GTM to confirm the event.
+    redirectTimeoutMs: 1500,
   },
 };
 
@@ -475,39 +483,83 @@ class VirscidianFormHandler {
     return "Please complete the captcha verification.";
   }
 
+  // Tracking values for this visit: the attribution cookie (90 days, written by
+  // marketing-cookie-tracking.js) overlaid with this session's URL params.
+  getTrackingValues() {
+    const values = {};
+    const isAllowed = (key) =>
+      FORM_CONFIG.trackingParams.allowPatterns.some((pattern) =>
+        pattern.test(key),
+      );
+
+    const cookieValues = this.readJsonCookie(
+      FORM_CONFIG.trackingParams.cookieName,
+    );
+    Object.keys(cookieValues).forEach((key) => {
+      if (isAllowed(key) && cookieValues[key]) {
+        values[key] = String(cookieValues[key]);
+      }
+    });
+
+    const persisted = sessionStorage.getItem(
+      FORM_CONFIG.trackingParams.sessionStorageKey,
+    );
+    if (persisted) {
+      new URLSearchParams(persisted).forEach((value, key) => {
+        if (isAllowed(key) && value) {
+          values[key] = value;
+        }
+      });
+    }
+
+    return values;
+  }
+
+  readJsonCookie(name) {
+    const prefix = name + "=";
+    const match = (document.cookie ? document.cookie.split("; ") : []).find(
+      (c) => c.indexOf(prefix) === 0,
+    );
+    if (!match) return {};
+
+    try {
+      const parsed = JSON.parse(decodeURIComponent(match.slice(prefix.length)));
+      return parsed && typeof parsed === "object" ? parsed : {};
+    } catch (e) {
+      return {};
+    }
+  }
+
   setupTrackingParams(config) {
     if (!FORM_CONFIG.trackingParams.enabled) return;
 
-    const persistedParams = sessionStorage.getItem(
-      FORM_CONFIG.trackingParams.sessionStorageKey,
-    );
+    const values = this.getTrackingValues();
 
-    if (!persistedParams) return;
-
-    const urlParams = new URLSearchParams(persistedParams);
-
-    urlParams.forEach((value, key) => {
-      const isAllowed = FORM_CONFIG.trackingParams.allowPatterns.some(
-        (pattern) => pattern.test(key),
+    Object.keys(values).forEach((key) => {
+      const existingFields = config.formElement.querySelectorAll(
+        `input[name="${key}"]`,
       );
 
-      if (isAllowed) {
-        const existingField = config.formElement.querySelector(
-          `input[name="${key}"]`,
-        );
-        if (existingField) return;
-
-        const trackingField = document.createElement("input");
-        trackingField.type = "hidden";
-        trackingField.name = key;
-        trackingField.value = value;
-        trackingField.setAttribute("data-tracking-param", "true");
-
-        config.formElement.insertBefore(
-          trackingField,
-          config.formElement.firstChild,
-        );
+      // A field built in Webflow already exists: fill it if it is still empty.
+      // (Previously such fields were skipped, so a visitor who landed directly
+      // on a form page submitted them blank.)
+      if (existingFields.length) {
+        existingFields.forEach((field) => {
+          if (!field.value) field.value = values[key];
+        });
+        return;
       }
+
+      const trackingField = document.createElement("input");
+      trackingField.type = "hidden";
+      trackingField.name = key;
+      trackingField.value = values[key];
+      trackingField.setAttribute("data-tracking-param", "true");
+
+      config.formElement.insertBefore(
+        trackingField,
+        config.formElement.firstChild,
+      );
     });
   }
 
@@ -845,18 +897,52 @@ class VirscidianFormHandler {
     });
   }
 
+  // Push the lead conversion to the dataLayer. `onDone` (optional) runs once,
+  // when GTM has processed the event or after the timeout, whichever is first,
+  // so a redirect never strands the user if GTM is blocked or slow.
+  pushLeadEvent(config, onDone) {
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      if (onDone) onDone();
+    };
+
+    try {
+      window.dataLayer = window.dataLayer || [];
+      const event = {
+        event: FORM_CONFIG.leadEvent.name,
+        form_id: config.formId, // contact-us, event-form, resources-form
+        form_name: config.formElement.getAttribute("data-name"),
+        page_path: window.location.pathname,
+      };
+      if (onDone) {
+        event.eventCallback = finish;
+        event.eventTimeout = FORM_CONFIG.leadEvent.redirectTimeoutMs;
+      }
+      window.dataLayer.push(event);
+    } catch (e) {
+      this.warn("dataLayer push failed", e);
+    }
+
+    if (onDone) {
+      setTimeout(finish, FORM_CONFIG.leadEvent.redirectTimeoutMs);
+    }
+  }
+
   handleSuccess(config) {
-    this.clearCookie("marketing_tracking");
+    this.clearCookie(FORM_CONFIG.trackingParams.cookieName);
 
     if (config.redirectUrl) {
       // Keep form visible but interactive elements disabled ideally,
       // but simpler to just show success and redirect.
 
       const redirectUrl = this.buildRedirectUrl(config.redirectUrl);
-      setTimeout(() => {
+      this.pushLeadEvent(config, () => {
         window.location.href = redirectUrl;
-      }, 100);
+      });
     } else {
+      this.pushLeadEvent(config);
       // Native Success Mode for Webflow
       config.formElement.style.display = "none";
 

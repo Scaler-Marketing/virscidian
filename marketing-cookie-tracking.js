@@ -20,7 +20,14 @@
       {
         // Cookie that will hold marketing attribution data.
         cookieName: "marketing_tracking",
-        queryParams: ["utm_medium", "utm_source", "utm_campaign", "gclid"],
+        queryParams: [
+          "utm_medium",
+          "utm_source",
+          "utm_campaign",
+          "utm_term",
+          "utm_content",
+          "gclid",
+        ],
         maxAgeSeconds: 60 * 60 * 24 * 90, // 90 days
         path: "/",
         sameSite: "Lax",
@@ -105,41 +112,6 @@
     return Object.keys(value).length === 0;
   }
 
-  function stripTrackedParamsFromUrl(queryParams) {
-    if (!window.history || typeof window.history.replaceState !== "function") {
-      return;
-    }
-
-    var url = new URL(window.location.href);
-    var didChange = false;
-
-    for (var i = 0; i < queryParams.length; i += 1) {
-      var key = queryParams[i];
-
-      if (url.searchParams.has(key)) {
-        url.searchParams.delete(key);
-        didChange = true;
-      }
-    }
-
-    if (!didChange) {
-      return;
-    }
-
-    var nextUrl = url.pathname;
-    var nextSearch = url.searchParams.toString();
-
-    if (nextSearch) {
-      nextUrl += "?" + nextSearch;
-    }
-
-    if (url.hash) {
-      nextUrl += url.hash;
-    }
-
-    window.history.replaceState(window.history.state, "", nextUrl);
-  }
-
   function processCookieConfig(cookieConfig) {
     var incomingValues = getValuesFromUrl(cookieConfig.queryParams);
 
@@ -158,8 +130,9 @@
       );
     }
 
+    // Params are intentionally left in the address bar so GA4 can read the
+    // campaign (UTMs/gclid) when it records the page view.
     writeJsonCookie(cookieConfig, cookieValue);
-    stripTrackedParamsFromUrl(cookieConfig.queryParams);
   }
 
   for (var i = 0; i < CONFIG.cookies.length; i += 1) {
